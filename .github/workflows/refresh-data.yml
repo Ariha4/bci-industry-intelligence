@@ -7,7 +7,12 @@ on:
     # Every Monday at 09:00 UTC -- keeps the dataset current without
     # requiring a manual re-run.
     - cron: "0 9 * * 1"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      allow_shrink:
+        description: "Accept a fetch with far fewer trials than last week (only after checking the drop is real)"
+        type: boolean
+        default: false
 
 jobs:
   refresh:
@@ -24,8 +29,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Fails (and nothing is committed) if the fetch is empty or lost more
+      # than 20% of last week's trials; see the docstring in fetch_trials.py.
       - name: Fetch live trial data from ClinicalTrials.gov
-        run: python src/fetch_trials.py
+        run: python src/fetch_trials.py ${{ inputs.allow_shrink && '--allow-shrink' || '' }}
 
       - name: Process into tidy dataset
         run: python src/process.py

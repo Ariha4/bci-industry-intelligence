@@ -56,6 +56,16 @@ docker build -t bci-api . && docker run -p 8000:8000 bci-api
 
 Tests in `tests/test_api.py` mock ClinicalTrials.gov with `httpx.MockTransport`, including a test that the concurrent fetch never exceeds the cap and finishes faster than sequential requests.
 
+### Refresh safeguards
+
+The weekly job commits whatever it fetches, so `src/fetch_trials.py` guards against publishing bad data:
+
+- **Retries:** rate limits (429), gateway errors (5xx) and dropped connections are retried with exponential backoff, honoring `Retry-After`. Client errors (4xx) fail immediately, since retrying a bad query won't fix it.
+- **Truncation warning:** if a query still has more pages after the page limit, the run prints a warning instead of silently dropping trials.
+- **Shrink check:** before writing, the new trial count is compared with the committed `data/raw/trials_processed.csv`. An empty fetch, or one with more than 20% fewer trials, exits non-zero so nothing is committed or deployed. If the drop is real, re-run with `python src/fetch_trials.py --allow-shrink` (or tick `allow_shrink` when running the workflow manually).
+
+These paths are covered by `tests/test_fetch.py`, which fakes the API so it runs offline.
+
 ## Project structure
 
 ```
