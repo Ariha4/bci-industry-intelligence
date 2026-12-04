@@ -32,6 +32,7 @@ Output:
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -87,16 +88,58 @@ CONDITION_TERMS = [
 RAW_OUTPUT_PATH = Path(__file__).resolve().parent.parent / "data" / "raw" / "trials_raw.json"
 REQUEST_DELAY_SECONDS = 0.34  # be polite to the public API
 
+# Transient failures (rate limiting, gateway hiccups, dropped connections)
+# are retried with exponential backoff. Anything else -- a 400 from a bad
+# query, a 404 -- is a real bug and fails immediately.
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
+BACKOFF_BASE_SECONDS = 2.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def _retry_delay(attempt: int, response: requests.Response | None = None) -> float:
+    """Seconds to wait before retry number `attempt` (1-based).
+
+    Honors a numeric Retry-After header when the server sends one (capped so
+    a misbehaving header can't stall the weekly job), otherwise backs off
+    exponentially: 2s, 4s, 8s.
+    """
+    if response is not None:
+        retry_after = response.headers.get("Retry-After", "")
+        if retry_after.strip().isdigit():
+            return min(float(retry_after), MAX_RETRY_AFTER_SECONDS)
+    return BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+
 
 def _get(params: dict[str, Any]) -> dict[str, Any]:
     params = {**params, "format": "json"}
-    resp = requests.get(API_BASE, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        is_last_attempt = attempt == MAX_ATTEMPTS
+        try:
+            resp = requests.get(API_BASE, params=params, timeout=30)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if is_last_attempt:
+                raise
+            delay = _retry_delay(attempt)
+            print(f"  {error.__class__.__name__}; retrying in {delay:.0f}s", file=sys.stderr)
+            time.sleep(delay)
+            continue
+        if resp.status_code in RETRYABLE_STATUS_CODES and not is_last_attempt:
+            delay = _retry_delay(attempt, resp)
+            print(f"  HTTP {resp.status_code}; retrying in {delay:.0f}s", file=sys.stderr)
+            time.sleep(delay)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise AssertionError("unreachable: the last attempt either returns or raises")
 
 
 def _paginate(params: dict[str, Any], page_size: int = 100, max_pages: int = 20) -> list[dict]:
-    """Follow nextPageToken until exhausted or max_pages is hit."""
+    """Follow nextPageToken until exhausted or max_pages is hit.
+
+    Hitting max_pages with a token still pending means results were cut off;
+    that is reported as a warning rather than silently dropping trials.
+    """
     studies: list[dict] = []
     page_token = None
     for _ in range(max_pages):
@@ -109,6 +152,12 @@ def _paginate(params: dict[str, Any], page_size: int = 100, max_pages: int = 20)
         time.sleep(REQUEST_DELAY_SECONDS)
         if not page_token:
             break
+    if page_token:
+        print(
+            f"WARNING: stopped after {max_pages} pages ({len(studies)} studies) for {params}; "
+            "more results exist. Narrow the query or raise max_pages.",
+            file=sys.stderr,
+        )
     return studies
 
 
